@@ -1,0 +1,672 @@
+diff --git a/apps/server/src/binCli.ts b/apps/server/src/binCli.ts
+index 995b207e..29cf8775 100644
+--- a/apps/server/src/binCli.ts
++++ b/apps/server/src/binCli.ts
+@@ -5,7 +5,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+ import * as NodeServices from "@effect/platform-node/NodeServices";
+ import * as Effect from "effect/Effect";
+ import * as Layer from "effect/Layer";
+-import { Argument, Command } from "effect/cli";
++import { Command } from "effect/cli";
+ import * as CliError from "effect/cli/CliError";
+ 
+ import * as NetService from "@t3tools/shared/Net";
+@@ -40,31 +40,16 @@ import { themeCommand } from "./cli/theme.ts";
+ import { traceCommand } from "./cli/trace.ts";
+ import { triageCommand } from "./cli/triage.ts";
+ import { connectCommand, statusCommand, upCommand } from "./cli/up.ts";
++import { connectAccessCommand } from "./cli/connectAccess.ts";
+ 
+ const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
+ 
+-const connectPublicConfigMissingMessage =
+-  "T3 Connect commands are unavailable: this build is missing T3 Connect public configuration.";
+-
+-class ConnectPublicConfigMissingError extends CliError.UserError {
+-  override get message() {
+-    return connectPublicConfigMissingMessage;
+-  }
+-}
+-
+-const connectUnavailableCommand = Command.make("connect", {
+-  command: Argument.String("command").pipe(Argument.variadic),
+-}).pipe(
+-  Command.withDescription("T3 Connect is unavailable in builds without public configuration."),
+-  Command.unlisted,
+-  Command.withHandler(() =>
+-    Effect.fail(
+-      new CliError.ShowHelp({
+-        commandPath: ["t3", "connect"],
+-        errors: [new ConnectPublicConfigMissingError({ cause: connectPublicConfigMissingMessage })],
+-      }),
+-    ),
++// Self-hosted Cloudflare Access needs no hosted relay, so it stays available without public config.
++const connectSelfHostedCommand = Command.make("connect").pipe(
++  Command.withDescription(
++    "Reach this machine from other devices. This build supports self-hosted Cloudflare Access only.",
+   ),
++  Command.withSubcommands([connectAccessCommand]),
+ );
+ 
+ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
+@@ -113,7 +98,7 @@ export const makeCli = ({ cloudEnabled = hasCloudPublicConfig } = {}) =>
+       doctorCommand,
+       policyCommand,
+       triageCommand,
+-      cloudEnabled ? connectCommand : connectUnavailableCommand,
++      cloudEnabled ? connectCommand : connectSelfHostedCommand,
+     ]),
+   );
+ 
+diff --git a/apps/server/src/cli/connectAccess.ts b/apps/server/src/cli/connectAccess.ts
+new file mode 100644
+index 00000000..63a5d730
+--- /dev/null
++++ b/apps/server/src/cli/connectAccess.ts
+@@ -0,0 +1,162 @@
++import * as Config from "effect/Config";
++import * as Console from "effect/Console";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Option from "effect/Option";
++import * as Schema from "effect/Schema";
++import { Command, Flag } from "effect/cli";
++
++import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
++import {
++  ACCESS_TUNNEL_CONFIG_SECRET,
++  decodeAccessTunnelConfig,
++  encodeAccessTunnelConfig,
++  normalizeAccessHostname,
++  parseTunnelToken,
++} from "../cloud/AccessTunnel.ts";
++import { projectLocationFlags } from "./config.ts";
++import { runCloudCommand } from "./connect.ts";
++import { resolveHostCliHint } from "./invocation.ts";
++
++export const ACCESS_TUNNEL_TOKEN_ENV = "T3CODE_CLOUDFLARE_TUNNEL_TOKEN";
++
++class AccessSetupError extends Schema.TaggedError<AccessSetupError>()("AccessSetupError", {
++  detail: Schema.String,
++}) {}
++
++const hostnameFlag = Flag.String("hostname").pipe(
++  Flag.withDescription("Public hostname protected by Cloudflare Access, e.g. t3.example.com."),
++);
++const tokenFileFlag = Flag.String("token-file").pipe(
++  Flag.withDescription(
++    `File holding the tunnel token (Terraform output \`tunnel_token\`). Defaults to $${ACCESS_TUNNEL_TOKEN_ENV}. Tokens are never accepted as arguments.`,
++  ),
++  Flag.optional,
++);
++
++const readToken = Effect.fn("cloud.access.read_token")(function* (
++  tokenFile: Option.Option<string>,
++) {
++  if (Option.isSome(tokenFile)) {
++    const fs = yield* FileSystem.FileSystem;
++    return yield* fs
++      .readFileString(tokenFile.value)
++      .pipe(
++        Effect.mapError(
++          () =>
++            new AccessSetupError({ detail: `Could not read the token file ${tokenFile.value}.` }),
++        ),
++      );
++  }
++  const fromEnv = yield* Config.String(ACCESS_TUNNEL_TOKEN_ENV).pipe(
++    Config.option,
++    Effect.orElseSucceed(() => Option.none<string>()),
++  );
++  if (Option.isSome(fromEnv)) return fromEnv.value;
++  return yield* new AccessSetupError({
++    detail: `Pass --token-file or set ${ACCESS_TUNNEL_TOKEN_ENV}.`,
++  });
++});
++
++const failWith = (error: AccessSetupError) =>
++  Console.error(`✗ ${error.detail}`).pipe(
++    Effect.andThen(Effect.sync(() => void (process.exitCode = 1))),
++  );
++
++const enableCommand = Command.make("enable", {
++  ...projectLocationFlags,
++  hostname: hostnameFlag,
++  tokenFile: tokenFileFlag,
++}).pipe(
++  Command.withDescription(
++    "Serve this machine through your own Cloudflare Tunnel behind Cloudflare Access.",
++  ),
++  Command.withHandler((flags) =>
++    runCloudCommand(
++      flags,
++      Effect.gen(function* () {
++        const hostname = normalizeAccessHostname(flags.hostname);
++        if (hostname === null) {
++          return yield* new AccessSetupError({
++            detail: `${flags.hostname} is not a hostname like t3.example.com.`,
++          });
++        }
++        const connectorToken = (yield* readToken(flags.tokenFile)).trim();
++        const parsed = parseTunnelToken(connectorToken);
++        if (parsed === null) {
++          return yield* new AccessSetupError({
++            detail:
++              "That is not a Cloudflare tunnel token. Use the module's `tunnel_token` output.",
++          });
++        }
++        const secrets = yield* ServerSecretStore.ServerSecretStore;
++        yield* secrets.set(
++          ACCESS_TUNNEL_CONFIG_SECRET,
++          new TextEncoder().encode(encodeAccessTunnelConfig({ connectorToken, hostname })),
++        );
++        const restart = yield* resolveHostCliHint("service restart", flags.baseDir);
++        const pair = yield* resolveHostCliHint("pair", flags.baseDir);
++        yield* Console.log(
++          [
++            `✓ Cloudflare Access tunnel saved · https://${hostname} · tunnel ${parsed.tunnelId}`,
++            "",
++            "Next",
++            `  Restart the server (\`${restart}\`) to start the connector.`,
++            `  Then run \`${pair} --cloudflare-access\` and open the link on your other device.`,
++          ].join("\n"),
++        );
++      }).pipe(Effect.catchTags({ AccessSetupError: failWith })),
++      { quietLogs: true },
++    ),
++  ),
++);
++
++const disableCommand = Command.make("disable", projectLocationFlags).pipe(
++  Command.withDescription("Stop serving this machine through Cloudflare Access."),
++  Command.withHandler((flags) =>
++    runCloudCommand(
++      flags,
++      Effect.gen(function* () {
++        const secrets = yield* ServerSecretStore.ServerSecretStore;
++        yield* secrets.remove(ACCESS_TUNNEL_CONFIG_SECRET);
++        const restart = yield* resolveHostCliHint("service restart", flags.baseDir);
++        yield* Console.log(
++          `✓ Cloudflare Access tunnel removed. Restart the server (\`${restart}\`) to stop the connector.`,
++        );
++      }),
++      { quietLogs: true },
++    ),
++  ),
++);
++
++const statusCommand = Command.make("status", projectLocationFlags).pipe(
++  Command.withDescription("Show the Cloudflare Access tunnel configuration."),
++  Command.withHandler((flags) =>
++    runCloudCommand(
++      flags,
++      Effect.gen(function* () {
++        const secrets = yield* ServerSecretStore.ServerSecretStore;
++        const stored = yield* secrets.get(ACCESS_TUNNEL_CONFIG_SECRET);
++        const config = Option.flatMap(stored, (bytes) =>
++          decodeAccessTunnelConfig(new TextDecoder().decode(bytes)),
++        );
++        if (Option.isNone(config)) {
++          yield* Console.log("Cloudflare Access tunnel: not configured");
++          return;
++        }
++        const tunnel = parseTunnelToken(config.value.connectorToken);
++        yield* Console.log(
++          `Cloudflare Access tunnel: https://${config.value.hostname}${tunnel ? ` · tunnel ${tunnel.tunnelId}` : ""}`,
++        );
++      }),
++      { quietLogs: true },
++    ),
++  ),
++);
++
++export const connectAccessCommand = Command.make("access").pipe(
++  Command.withDescription(
++    "Self-hosted remote access through your own Cloudflare Tunnel and Cloudflare Access.",
++  ),
++  Command.withSubcommands([enableCommand, disableCommand, statusCommand]),
++);
+diff --git a/apps/server/src/cli/pair.ts b/apps/server/src/cli/pair.ts
+index 2d45d45b..cbbc4b5a 100644
+--- a/apps/server/src/cli/pair.ts
++++ b/apps/server/src/cli/pair.ts
+@@ -32,6 +32,8 @@ import { FetchHttpClient, HttpClient, HttpClientRequest, HttpClientResponse } fr
+ 
+ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+ import * as ServerConfig from "../config.ts";
++import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
++import { ACCESS_TUNNEL_CONFIG_SECRET, decodeAccessTunnelConfig } from "../cloud/AccessTunnel.ts";
+ import * as ManagedLimits from "../policy/managedLimits.ts";
+ import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+ import { resolveBaseDir } from "../os-jank.ts";
+@@ -528,6 +530,39 @@ const tailscaleServePortFlag = Flag.Int("tailscale-serve-port").pipe(
+   Flag.withDefault(DEFAULT_TAILSCALE_SERVE_PORT),
+ );
+ 
++const cloudflareAccessFlag = Flag.Boolean("cloudflare-access").pipe(
++  Flag.withDescription(
++    "Pair through the hostname saved by `t3 connect access enable` (Cloudflare Access).",
++  ),
++  Flag.withDefault(false),
++);
++
++class AccessTunnelNotConfiguredError extends Schema.TaggedError<AccessTunnelNotConfiguredError>()(
++  "AccessTunnelNotConfiguredError",
++  {},
++) {
++  override get message() {
++    return "No Cloudflare Access tunnel is configured. Run `t3 connect access enable` first.";
++  }
++}
++
++const resolveAccessPairingBase = Effect.fn("pair.resolve_access_base")(function* (
++  config: ServerConfig.ServerConfig["Service"],
++) {
++  const stored = yield* Effect.gen(function* () {
++    const secrets = yield* ServerSecretStore.ServerSecretStore;
++    return yield* secrets.get(ACCESS_TUNNEL_CONFIG_SECRET);
++  }).pipe(
++    Effect.provide(ServerSecretStore.layer.pipe(Layer.provide(ServerConfig.layer(config)))),
++    Effect.orElseSucceed(() => Option.none<Uint8Array>()),
++  );
++  const access = Option.flatMap(stored, (bytes) =>
++    decodeAccessTunnelConfig(new TextDecoder().decode(bytes)),
++  );
++  if (Option.isNone(access)) return yield* new AccessTunnelNotConfiguredError();
++  return `https://${access.value.hostname}`;
++});
++
+ export const pairCommand = Command.make("pair", {
+   baseDir: baseDirFlag,
+   scopes: authScopesFlag(AuthStandardClientScopes),
+@@ -535,6 +570,7 @@ export const pairCommand = Command.make("pair", {
+   label: labelFlag,
+   tailscale: tailscaleFlag,
+   tailscaleServePort: tailscaleServePortFlag,
++  cloudflareAccess: cloudflareAccessFlag,
+ }).pipe(
+   Command.withDescription(
+     "Mint a pairing token for a running T3 Code server and print it as a QR code.",
+@@ -564,8 +600,14 @@ export const pairCommand = Command.make("pair", {
+       }
+ 
+       const notes: Array<string> = [];
++      const config = yield* makePairServerConfig({ target, logLevel });
+       let pairingBaseUrl: string;
+-      if (flags.tailscale) {
++      if (flags.cloudflareAccess) {
++        pairingBaseUrl = yield* resolveAccessPairingBase(config);
++        notes.push(
++          "Open it on a device that can sign in to your Cloudflare Access application; Access asks first, then T3 Code pairs.",
++        );
++      } else if (flags.tailscale) {
+         // Serve stays on after this command exits, so refuse before turning it on.
+         const policy = yield* ManagedPolicy.ManagedPolicy.pipe(Effect.provide(ManagedPolicy.layer));
+         if (!ManagedLimits.allowsRemoteClients(policy)) {
+@@ -598,7 +640,6 @@ export const pairCommand = Command.make("pair", {
+         }
+       }
+ 
+-      const config = yield* makePairServerConfig({ target, logLevel });
+       const issued = yield* mintPairingLink({
+         config,
+         scopes: flags.scopes,
+diff --git a/apps/server/src/cli/up.ts b/apps/server/src/cli/up.ts
+index a56e478c..082f55a1 100644
+--- a/apps/server/src/cli/up.ts
++++ b/apps/server/src/cli/up.ts
+@@ -28,6 +28,7 @@ import {
+   runCloudCommand,
+   waitForReachability,
+ } from "./connect.ts";
++import { connectAccessCommand } from "./connectAccess.ts";
+ import { resolveHostCliCommand } from "./invocation.ts";
+ import * as CliService from "./service.ts";
+ 
+@@ -504,7 +505,7 @@ export const connectCommand = Command.make("connect", {
+       { quietLogs: true },
+     ),
+   ),
+-  Command.withSubcommands(connectSubcommands),
++  Command.withSubcommands([...connectSubcommands, connectAccessCommand]),
+ );
+ 
+ /** `t3 status --json`, for scripts and agents. */
+diff --git a/apps/server/src/cli/update.test.ts b/apps/server/src/cli/update.test.ts
+index b5d3394f..644d78f6 100644
+--- a/apps/server/src/cli/update.test.ts
++++ b/apps/server/src/cli/update.test.ts
+@@ -58,7 +58,7 @@ it.effect("authenticates each release page until the requested channel is found"
+     const httpClient = HttpClient.make((request) => {
+       const url = new URL(request.url);
+       assert.equal(url.origin, "https://api.github.com");
+-      assert.equal(url.pathname, "/repos/pingdotgg/t3code/releases");
++      assert.equal(url.pathname, "/repos/HikaruEgashira/t3code-cloudflare-access/releases");
+       assert.equal(request.headers.accept, "application/vnd.github+json");
+       assert.equal(request.headers.authorization, "Bearer gh-token");
+       const page = url.searchParams.get("page") ?? "";
+diff --git a/apps/server/src/cloud/AccessTunnel.test.ts b/apps/server/src/cloud/AccessTunnel.test.ts
+new file mode 100644
+index 00000000..1c86df5e
+--- /dev/null
++++ b/apps/server/src/cloud/AccessTunnel.test.ts
+@@ -0,0 +1,64 @@
++import { describe, expect, it } from "@effect/vitest";
++import * as Option from "effect/Option";
++
++import {
++  accessTunnelArgs,
++  accessTunnelOrigin,
++  decodeAccessTunnelConfig,
++  encodeAccessTunnelConfig,
++  normalizeAccessHostname,
++  parseTunnelToken,
++} from "./AccessTunnel.ts";
++
++const token = Buffer.from(JSON.stringify({ a: "acct", t: "tunnel-id", s: "c2VjcmV0" })).toString(
++  "base64",
++);
++
++describe("normalizeAccessHostname", () => {
++  it("accepts and lowercases DNS names", () => {
++    expect(normalizeAccessHostname(" T3.Example.com. ")).toBe("t3.example.com");
++  });
++  it.each([
++    "https://t3.example.com",
++    "t3.example.com:443",
++    "t3.example.com/x",
++    "*.example.com",
++    "localhost",
++    "",
++  ])("rejects %s", (input) => {
++    expect(normalizeAccessHostname(input)).toBeNull();
++  });
++});
++
++describe("parseTunnelToken", () => {
++  it("reads the tunnel id", () => {
++    expect(parseTunnelToken(`${token}\n`)).toEqual({ tunnelId: "tunnel-id" });
++  });
++  it.each(["", "not-base64!", Buffer.from("{}").toString("base64"), "cf-api-token-1234"])(
++    "rejects %s",
++    (input) => {
++      expect(parseTunnelToken(input)).toBeNull();
++    },
++  );
++});
++
++describe("accessTunnelOrigin", () => {
++  it("always targets loopback, even when listening on all interfaces", () => {
++    expect(accessTunnelOrigin({ host: "0.0.0.0", port: 3773 })).toBe("http://127.0.0.1:3773");
++    expect(accessTunnelOrigin({ host: undefined, port: 4000 })).toBe("http://127.0.0.1:4000");
++    expect(accessTunnelOrigin({ host: "::1", port: 4000 })).toBe("http://[::1]:4000");
++  });
++  it("passes the token by environment, never as an argument", () => {
++    const args = accessTunnelArgs("http://127.0.0.1:3773");
++    expect(args).toContain("--url");
++    expect(args.join(" ")).not.toContain("--token");
++  });
++});
++
++describe("config codec", () => {
++  it("round-trips", () => {
++    const config = { connectorToken: token, hostname: "t3.example.com" };
++    expect(decodeAccessTunnelConfig(encodeAccessTunnelConfig(config))).toEqual(Option.some(config));
++    expect(Option.isNone(decodeAccessTunnelConfig("{}"))).toBe(true);
++  });
++});
+diff --git a/apps/server/src/cloud/AccessTunnel.ts b/apps/server/src/cloud/AccessTunnel.ts
+new file mode 100644
+index 00000000..aa188fd9
+--- /dev/null
++++ b/apps/server/src/cloud/AccessTunnel.ts
+@@ -0,0 +1,199 @@
++/**
++ * Self-hosted Cloudflare Access connector: runs cloudflared for a tunnel in the user's own account,
++ * never talking to the hosted relay. The tunnel must be locally configured so `--url` pins it to
++ * this server's loopback origin; Access gates the edge and pairing auth still applies behind it.
++ */
++import * as HostProcess from "@t3tools/shared/HostProcess";
++import * as RelayClient from "@t3tools/shared/relayClient";
++import * as Clock from "effect/Clock";
++import * as Context from "effect/Context";
++import * as Duration from "effect/Duration";
++import * as Effect from "effect/Effect";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Schema from "effect/Schema";
++import * as Stream from "effect/Stream";
++import * as ChildProcess from "effect/process/ChildProcess";
++import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
++
++import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
++import * as ServerConfig from "../config.ts";
++
++export const ACCESS_TUNNEL_CONFIG_SECRET = "cloudflare-access-tunnel-config";
++
++export const AccessTunnelConfig = Schema.Struct({
++  connectorToken: Schema.NonEmptyString,
++  hostname: Schema.NonEmptyString,
++});
++export type AccessTunnelConfig = typeof AccessTunnelConfig.Type;
++
++const AccessTunnelConfigJson = Schema.fromJsonString(AccessTunnelConfig);
++export const decodeAccessTunnelConfig = Schema.decodeUnknownOption(AccessTunnelConfigJson);
++export const encodeAccessTunnelConfig = (config: AccessTunnelConfig): string =>
++  JSON.stringify({ connectorToken: config.connectorToken, hostname: config.hostname });
++
++const HOSTNAME_PATTERN = /^(?=.{1,253}$)(?!-)[a-z0-9-]{1,63}(?<!-)(\.(?!-)[a-z0-9-]{1,63}(?<!-))+$/;
++
++/** A bare DNS name, lowercased. Rejects schemes, ports, paths, and wildcards. */
++export function normalizeAccessHostname(input: string): string | null {
++  const hostname = input.trim().toLowerCase().replace(/\.$/, "");
++  return HOSTNAME_PATTERN.test(hostname) ? hostname : null;
++}
++
++/**
++ * A Cloudflare tunnel token is base64 JSON with account tag `a`, tunnel id `t`, and secret `s`.
++ * Checking the shape catches a pasted API token or tunnel id before the server crash-loops on it.
++ */
++export function parseTunnelToken(input: string): { readonly tunnelId: string } | null {
++  const token = input.trim();
++  if (token.length === 0 || token.length > 4096) return null;
++  try {
++    const decoded: unknown = JSON.parse(Buffer.from(token, "base64").toString("utf8"));
++    if (typeof decoded !== "object" || decoded === null) return null;
++    const { a, t, s } = decoded as Record<string, unknown>;
++    if (typeof a === "string" && typeof t === "string" && typeof s === "string") {
++      return { tunnelId: t };
++    }
++  } catch {
++    return null;
++  }
++  return null;
++}
++
++/** Origin the connector forwards to: always this server's own loopback listener. */
++export function accessTunnelOrigin(config: {
++  readonly host: string | undefined;
++  readonly port: number;
++}) {
++  const host = config.host === "::1" || config.host === "[::1]" ? "[::1]" : "127.0.0.1";
++  return `http://${host}:${config.port}`;
++}
++
++export function accessTunnelArgs(origin: string): ReadonlyArray<string> {
++  return [
++    "tunnel",
++    "--no-autoupdate",
++    "--loglevel",
++    "info",
++    "--metrics",
++    "127.0.0.1:0",
++    "run",
++    "--url",
++    origin,
++  ];
++}
++
++const RESTART_BASE_MS = 2_000;
++const RESTART_MAX_MS = 60_000;
++const STABLE_UPTIME_MS = 60_000;
++
++export class AccessTunnel extends Context.Service<
++  AccessTunnel,
++  {
++    /** The hostname being served, or null when no Access tunnel is configured. */
++    readonly hostname: string | null;
++  }
++>()("t3/cloud/AccessTunnel") {}
++
++export const make = Effect.gen(function* () {
++  const secrets = yield* ServerSecretStore.ServerSecretStore;
++  const relayClient = yield* RelayClient.RelayClient;
++  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
++  const serverConfig = yield* ServerConfig.ServerConfig;
++  const env = yield* HostProcess.Environment;
++
++  const stored = yield* secrets
++    .get(ACCESS_TUNNEL_CONFIG_SECRET)
++    .pipe(Effect.orElseSucceed(() => Option.none<Uint8Array>()));
++  const config = Option.flatMap(stored, (bytes) =>
++    decodeAccessTunnelConfig(new TextDecoder().decode(bytes)),
++  );
++  if (Option.isNone(config)) {
++    if (Option.isSome(stored)) {
++      yield* Effect.logWarning("Ignoring unreadable Cloudflare Access tunnel config");
++    }
++    return AccessTunnel.of({ hostname: null });
++  }
++  const { connectorToken, hostname } = config.value;
++  const origin = accessTunnelOrigin(serverConfig);
++
++  const resolveExecutable = Effect.gen(function* () {
++    const resolved = yield* relayClient.resolve;
++    if (resolved.status === "available") return resolved;
++    if (resolved.status === "unsupported") return null;
++    yield* Effect.logInfo("Installing cloudflared for the Cloudflare Access tunnel");
++    return yield* relayClient.install.pipe(
++      Effect.catch((error) =>
++        Effect.logWarning("Could not install cloudflared", { reason: error.message }).pipe(
++          Effect.as(null),
++        ),
++      ),
++    );
++  });
++
++  const runOnce = Effect.scoped(
++    Effect.gen(function* () {
++      const executable = yield* resolveExecutable;
++      if (executable === null) {
++        yield* Effect.logWarning(
++          "cloudflared is unavailable; set T3CODE_CLOUDFLARED_PATH or install it on PATH",
++        );
++        return -1;
++      }
++      const child = yield* spawner.spawn(
++        ChildProcess.make(executable.executablePath, [...accessTunnelArgs(origin)], {
++          detached: false,
++          env: { ...env, TUNNEL_TOKEN: connectorToken },
++          shell: false,
++          stdout: "pipe",
++          stderr: "pipe",
++        }),
++      );
++      yield* Effect.logInfo("Cloudflare Access tunnel connector started", {
++        pid: Number(child.pid),
++        hostname,
++        origin,
++        version: executable.version,
++      });
++      yield* child.all.pipe(
++        Stream.decodeText(),
++        Stream.splitLines,
++        Stream.map((line) => line.replaceAll(connectorToken, "<redacted>").trim()),
++        Stream.filter((line) => line.length > 0),
++        Stream.runForEach((output) => Effect.logDebug("cloudflared", { output })),
++        Effect.ignore,
++        Effect.forkScoped,
++      );
++      return Number(yield* child.exitCode);
++    }),
++  );
++
++  const supervise = Effect.gen(function* () {
++    let delay = 0;
++    while (true) {
++      const startedAt = yield* Clock.currentTimeMillis;
++      const exit = yield* runOnce.pipe(
++        Effect.catchCause((cause) =>
++          Effect.logWarning("Cloudflare Access tunnel connector failed", { cause }).pipe(
++            Effect.as(-1),
++          ),
++        ),
++      );
++      const uptime = (yield* Clock.currentTimeMillis) - startedAt;
++      delay =
++        uptime >= STABLE_UPTIME_MS
++          ? RESTART_BASE_MS
++          : Math.min(delay === 0 ? RESTART_BASE_MS : delay * 2, RESTART_MAX_MS);
++      yield* Effect.logWarning("Cloudflare Access tunnel connector exited; restarting", {
++        exitCode: exit,
++        restartInMillis: delay,
++      });
++      yield* Effect.sleep(Duration.millis(delay));
++    }
++  });
++
++  yield* Effect.forkScoped(supervise);
++  return AccessTunnel.of({ hostname });
++});
++
++export const layer = Layer.effect(AccessTunnel, make);
+diff --git a/apps/server/src/server.ts b/apps/server/src/server.ts
+index 35f63e9c..9a5149ec 100644
+--- a/apps/server/src/server.ts
++++ b/apps/server/src/server.ts
+@@ -183,6 +183,7 @@ import * as ConnectReachability from "./cloud/ConnectReachability.ts";
+ import { pendingServiceUpdateExists } from "./cloud/updateHandoff.ts";
+ import * as RelayTracing from "./cloud/relayTracing.ts";
+ import * as CloudManagedEndpointRuntime from "./cloud/ManagedEndpointRuntime.ts";
++import * as AccessTunnel from "./cloud/AccessTunnel.ts";
+ import * as RelayClientLedger from "./cloud/RelayClientLedger.ts";
+ import {
+   MANAGED_TUNNEL_FIRST_REGISTRATION_JITTER,
+@@ -808,6 +809,10 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
+         Layer.provide(ExternalLauncher.layer),
+       ),
+       layerCloudManagedEndpointRuntime,
++      AccessTunnel.layer.pipe(
++        Layer.provide(ServerSecretStore.layer),
++        Layer.provide(layerRelayClient),
++      ),
+     ),
+   ),
+ );
+diff --git a/packages/shared/src/cliRelease.ts b/packages/shared/src/cliRelease.ts
+index 07a0c73b..0685e6c3 100644
+--- a/packages/shared/src/cliRelease.ts
++++ b/packages/shared/src/cliRelease.ts
+@@ -3,7 +3,8 @@ import * as Schema from "effect/Schema";
+ 
+ import { compareSemverVersions } from "./semver.ts";
+ 
+-const CLI_RELEASE_REPOSITORY = "pingdotgg/t3code";
++// Self-hosted Cloudflare Access fork: updates come from releases that carry the patch.
++const CLI_RELEASE_REPOSITORY = "HikaruEgashira/t3code-cloudflare-access";
+ export const CLI_RELEASES_PAGE_URL = `https://github.com/${CLI_RELEASE_REPOSITORY}/releases`;
+ export const CLI_RELEASE_CHECKSUMS_FILE = "SHA256SUMS";
+ export const CLI_RELEASE_BASE_URL_ENV = "T3CODE_RELEASE_BASE_URL";
+diff --git a/packages/ssh/src/tunnel.test.ts b/packages/ssh/src/tunnel.test.ts
+index 6c8ffd5a..4792b01f 100644
+--- a/packages/ssh/src/tunnel.test.ts
++++ b/packages/ssh/src/tunnel.test.ts
+@@ -330,7 +330,7 @@ describe("ssh tunnel scripts", () => {
+           assert.include(result.stderr, "download attempt");
+           // A bare curl error does not tell the user that t3 itself could not be downloaded.
+           assert.include(result.stderr, ARCHIVE.archiveVersion);
+-          assert.include(result.stderr, "https://github.com/pingdotgg/t3code/releases/download");
++          assert.include(result.stderr, "https://github.com/HikaruEgashira/t3code-cloudflare-access/releases/download");
+         } else {
+           assert.notInclude(result.stderr, "download attempt");
+           assert.include(result.stderr, "has no t3 release archive.");

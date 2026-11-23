@@ -1,0 +1,125 @@
+name: Release
+
+# A tag v<UPSTREAM_VERSION> publishes the patched CLI archives and the Terraform
+# module. Patched servers update from this repository's releases, so the tag
+# must equal the upstream version the patch applies to.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - id: version
+        run: |
+          source UPSTREAM
+          if [[ "$GITHUB_REF_NAME" != "v$UPSTREAM_VERSION" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME must be v$UPSTREAM_VERSION (see UPSTREAM)"
+            exit 1
+          fi
+          echo "version=$UPSTREAM_VERSION" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: preflight
+    name: Build ${{ matrix.key }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            key: linux-x64
+          - runner: ubuntu-24.04-arm
+            key: linux-arm64
+          - runner: macos-15
+            key: darwin-arm64
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Apply patch to upstream
+        run: scripts/apply-patch.sh "$RUNNER_TEMP/t3code"
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
+        with:
+          node-version-file: ${{ runner.temp }}/t3code/package.json
+          working-directory: ${{ runner.temp }}/t3code
+      - name: Install Linux packaging tools
+        if: runner.os == 'Linux'
+        run: command -v patchelf || { sudo apt-get update && sudo apt-get install -y patchelf; }
+      - name: Build archive
+        env:
+          T3_BUILD_WORKDIR: ${{ runner.temp }}
+          T3CODE_TELEMETRY_CHANNEL: dev
+        run: scripts/build.sh dist
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cli-${{ matrix.key }}
+          path: dist/t3-${{ needs.preflight.outputs.version }}-${{ matrix.key }}.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: [preflight, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: cli-*
+          path: release
+          merge-multiple: true
+      - name: Package patch and Terraform module
+        run: |
+          cp patches/t3code-cloudflare-access.patch release/
+          tar --sort=name --owner=0 --group=0 --numeric-owner --mtime='1970-01-01' \
+            --exclude='.terraform*' --exclude='tests' \
+            -czf "release/t3code-cloudflare-access-terraform-${GITHUB_REF_NAME}.tar.gz" terraform
+          (cd release && sha256sum -- * > SHA256SUMS)
+          cat release/SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release/*
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          source UPSTREAM
+          notes="$(cat <<NOTES
+          T3 Code $VERSION ([upstream v$VERSION](https://github.com/$UPSTREAM_REPOSITORY/releases/tag/v$VERSION), \`$UPSTREAM_COMMIT\`) with self-hosted Cloudflare Access.
+
+          - CLI archives: \`t3-$VERSION-<platform>.tar.gz\` (darwin-arm64, linux-x64, linux-arm64)
+          - Terraform module: \`github.com/$GITHUB_REPOSITORY//terraform?ref=$GITHUB_REF_NAME\`, also attached as a tarball
+          - Patch: \`t3code-cloudflare-access.patch\`
+
+          Verify an archive with \`gh attestation verify <file> -R $GITHUB_REPOSITORY\` or \`sha256sum -c SHA256SUMS\`.
+          NOTES
+          )"
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$GITHUB_REF_NAME" \
+            --notes "$notes" \
+            --verify-tag

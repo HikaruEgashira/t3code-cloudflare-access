@@ -1,0 +1,14 @@
+{
+  "entries": [
+    {
+      "detector": "Cloudflare",
+      "raw_regex": "^[0-9a-f]{40}$",
+      "reason": "Git commit SHAs (GitHub Actions pins in .github/workflows, upstream commit in UPSTREAM); not credentials."
+    },
+    {
+      "detector": "Cloudflare",
+      "raw_regex": "^cloudflare_[a-z_]+",
+      "reason": "Cloudflare Terraform provider resource type names in terraform/main.tf; not credentials."
+    }
+  ]
+}
